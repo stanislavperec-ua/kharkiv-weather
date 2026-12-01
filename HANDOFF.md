@@ -56,10 +56,10 @@
 | Файл | Что внутри |
 |---|---|
 | `index.html` | HTML-разметка, ~1000 строк |
-| `app.js` | Вся клиентская логика, ванильный JS, **~16000 строк** (из них ~7000 — словарь I18N на 16 языков) |
+| `app.js` | Вся клиентская логика, ванильный JS, **~19500 строк** (из них около 8000 строк: словарь I18N на 16 языков) |
 | `style.css` | Liquid Glass UI, dark+light темы, responsive |
 | `service-worker.js` | PWA cache strategies (network-first для HTML/JS, cache-first для assets) |
-| `bot/src/index.js` | Cloudflare Worker, **~2700 строк**: webhook, команды бота, cron, accuracy-cron, HTTP API |
+| `bot/src/index.js` | Cloudflare Worker, **~3300 строк**: webhook, команды бота, cron, accuracy-cron, HTTP API, закрытая RPC-точка `WeatherNow` (v1.65.0) |
 | `bot/src/i18n.js` | **Словарь бота на 16 языков** + хелперы `t/tWhenStr/tPluralDays/tWindDir/tWeatherCodeLabel/tMoonName/tSourceFooter/detectLang` |
 | `bot/wrangler.toml` | Конфиг Worker'а (account_id, KV bindings, cron, ADMIN_USER_ID) |
 | `assets/scenes/` | 16 hero-фото (4 tod × 4 уровня облачности) |
@@ -88,6 +88,7 @@
 - `evaluateRule(rule, fc, sub)` — все 6 типов правил
 - `findFirstWetMinutely(m15, windowMin, minMm, minProb, utcOffsetSec)` — 15-мин поиск для precip_soon ≤ 2ч
 - `runCronCheck` / `runAccuracyCron` / `runObservationsCron` — cron-задачи
+- `WeatherNow.now(lat, lon)` (v1.65.0): закрытая RPC-точка для других Worker-ов аккаунта через Service Binding (потребитель: бот Svitlo, binding `METEO`). Smart-температура текущего часа тем же путём, что сводка бота; кэш 15 мин / сбой 5 мин; держит ячейку в `acc:registry`. Тест: `TZ=UTC node scripts/test-weather-now.mjs`
 
 ---
 

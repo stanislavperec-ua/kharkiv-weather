@@ -134,9 +134,10 @@ python -m http.server 8000 --bind 127.0.0.1
 ├── assets/scenes/          # 16 WebP фото-фонов hero (~700 КБ): 4 tod × 4 уровня облачности
 ├── admin.html + admin.js   # Веб-админка Telegram-бота (защищена паролем)
 ├── bot/                    # Cloudflare Worker — Telegram-бот
-│   ├── src/index.js        # Webhook, команды, cron-проверка правил, HTTP API для сайта
+│   ├── src/index.js        # Webhook, команды, cron-проверка правил, HTTP API для сайта, RPC-точка WeatherNow
 │   ├── wrangler.toml       # Конфиг Worker'а (KV bindings, cron */30, secrets)
 │   └── README.md           # Инструкция по деплою (wrangler login → secrets put → deploy)
+├── scripts/                # Node-тесты на реальном коде (test-*.mjs: Smart, ансамбль, осадки, гроза, WeatherNow)
 ├── README.md               # Этот файл
 ├── SECURITY.md             # Контракт безопасности и приватности
 ├── HANDOFF.md              # Исторический контекст (v0.4 из чата claude.ai)
