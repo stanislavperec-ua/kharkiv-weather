@@ -22,6 +22,7 @@
  *   STATS          — ключ "stats:<YYYY-MM-DD>" → JSON счётчики
  */
 
+import { WorkerEntrypoint } from 'cloudflare:workers';
 import {
   t, tPluralDays, tWhenStr, tInMinutes, tWindDir,
   tSourceLabel, tSourceFooter, tWeatherCodeLabel,
@@ -3156,4 +3157,140 @@ async function countSubscriptions(env) {
 
 function sleep(ms) {
   return new Promise(r => setTimeout(r, ms));
+}
+
+// ============================================================
+// RPC ENTRY POINT: WeatherNow (v1.65.0)
+// ============================================================
+// Named entry point for other Workers of the same Cloudflare account,
+// called through a Service Binding, e.g. in the caller's wrangler.toml:
+//   [[services]]
+//   binding = "METEO"
+//   service = "meteo-star-bot"
+//   entrypoint = "WeatherNow"
+// and then: const r = await env.METEO.now(49.8913, 36.021);
+//
+// There is no HTTP route for it, so it is not reachable from the internet.
+// It returns the Smart "now" for a point: the same value the bot's own
+// summary shows (fetchWeather with source 'smart', hour picked by
+// findNowIdx). It reuses the existing Smart path and never throws:
+// failures come back as { ok: false, error }.
+
+const WEATHER_NOW_TTL_OK_MS      = 15 * 60 * 1000;      // cache a good answer per point
+const WEATHER_NOW_TTL_FAIL_MS    = 5 * 60 * 1000;       // cache a failure: do not hammer a broken upstream
+const WEATHER_NOW_TIMEOUT_MS     = 10 * 1000;           // budget for one computation
+const WEATHER_NOW_REG_REFRESH_MS = 12 * 60 * 60 * 1000; // refresh the cell's lastReq at most this often
+const WEATHER_NOW_CREDIT = 'Open-Meteo.com, CC BY 4.0';
+const _weatherNowCache = new Map(); // "lat2_lon2" -> { ts, ttl, value }
+
+function weatherNowRound1(v) {
+  return (typeof v === 'number' && Number.isFinite(v)) ? Math.round(v * 10) / 10 : null;
+}
+
+function weatherNowValidCoords(lat, lon) {
+  return typeof lat === 'number' && typeof lon === 'number'
+    && Number.isFinite(lat) && Number.isFinite(lon)
+    && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+}
+
+// Keeps the point's accuracy cell in acc:registry, so the daily accuracy cron
+// keeps updating it (the cron drops cells nobody requested for
+// ACC_REGISTRY_TTL_MS). Writes only when the cell is missing or its lastReq
+// is older than WEATHER_NOW_REG_REFRESH_MS; the format is the existing one.
+async function weatherNowKeepCellRegistered(env, lat1, lon1) {
+  try {
+    const raw = await env.STATS.get(ACC_REGISTRY_KEY, { type: 'json' });
+    const reg = (raw && Array.isArray(raw.locations)) ? raw.locations : [];
+    const entry = reg.find(l => l.lat === lat1 && l.lon === lon1);
+    if (entry && (Date.now() - (entry.lastReq || 0)) < WEATHER_NOW_REG_REFRESH_MS) return;
+    await registerAccuracyLocation(env, lat1, lon1);
+  } catch (e) {
+    console.error('weatherNowKeepCellRegistered:', e);
+  }
+}
+
+async function weatherNowCountSamples(env, cell) {
+  try {
+    const stored = await env.STATS.get(`acc:loc:${cell}`, { type: 'json' });
+    return (stored && Array.isArray(stored.records)) ? stored.records.filter(r => r && r.actual).length : 0;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function weatherNowCompute(env, ctx, lat, lon) {
+  const upstream = { ok: false, error: 'upstream' };
+  const [lat1, lon1] = accGridCoords(lat, lon);
+  const cell = `${lat1.toFixed(1)}_${lon1.toFixed(1)}`;
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(weatherNowKeepCellRegistered(env, lat1, lon1));
+  }
+  // getSmartConfig caches its result (null included) for SMART_CFG_TTL_MS,
+  // so the config read here is the one fetchWeather uses a moment later.
+  // null means the KV read failed: fetchWeather then falls back to the plain mean.
+  const smartCfg = await getSmartConfig(env, lat, lon);
+  const samplesP = weatherNowCountSamples(env, cell);
+  const fc = await fetchWeather(lat, lon, { source: 'smart' }, env);
+  if (!fc || !fc.hourly || !Array.isArray(fc.hourly.time) || fc.hourly.time.length === 0) return upstream;
+  const utcOffsetSec = (typeof fc.utcOffsetSec === 'number') ? fc.utcOffsetSec : 0;
+  const nowIdx = findNowIdx(fc.hourly.time, utcOffsetSec);
+  const t = weatherNowRound1(fc.hourly.temperature_2m?.[nowIdx]);
+  if (t == null) return upstream;
+  const code = fc.hourly.weather_code?.[nowIdx];
+  return {
+    ok: true,
+    source: smartCfg ? 'smart' : 'avg',
+    t,
+    feels: weatherNowRound1(fc.hourly.apparent_temperature?.[nowIdx]),
+    code: (typeof code === 'number' && Number.isFinite(code)) ? Math.round(code) : null,
+    tMin: weatherNowRound1(fc.daily?.temperature_2m_min?.[0]),
+    tMax: weatherNowRound1(fc.daily?.temperature_2m_max?.[0]),
+    hour: fc.hourly.time[nowIdx],
+    utcOffsetSec,
+    cell,
+    samples: await samplesP,
+    credit: WEATHER_NOW_CREDIT,
+    at: Date.now()
+  };
+}
+
+async function weatherNow(env, ctx, lat, lon) {
+  try {
+    if (!weatherNowValidCoords(lat, lon)) return { ok: false, error: 'invalid_coords' };
+    const key = `${lat.toFixed(2)}_${lon.toFixed(2)}`;
+    const hit = _weatherNowCache.get(key);
+    if (hit && Date.now() - hit.ts < hit.ttl) return hit.value;
+
+    let timer = null;
+    const timeout = new Promise(resolve => {
+      timer = setTimeout(() => resolve({ ok: false, error: 'upstream' }), WEATHER_NOW_TIMEOUT_MS);
+    });
+    let value;
+    try {
+      value = await Promise.race([
+        weatherNowCompute(env, ctx, lat, lon).catch(e => {
+          console.error('weatherNow compute:', e);
+          return { ok: false, error: 'upstream' };
+        }),
+        timeout
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    _weatherNowCache.set(key, {
+      ts: Date.now(),
+      ttl: value.ok ? WEATHER_NOW_TTL_OK_MS : WEATHER_NOW_TTL_FAIL_MS,
+      value
+    });
+    return value;
+  } catch (e) {
+    console.error('weatherNow:', e);
+    return { ok: false, error: 'upstream' };
+  }
+}
+
+export class WeatherNow extends WorkerEntrypoint {
+  async now(lat, lon) {
+    return weatherNow(this.env, this.ctx, lat, lon);
+  }
 }

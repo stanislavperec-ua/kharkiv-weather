@@ -106,6 +106,34 @@ npm run deploy   # передеплой
 - `/admin_unban <chat_id>` — разблокировать
 - `/admin_test <chat_id>` — тестовое сообщение
 
+## RPC entry point `WeatherNow` (v1.65.0)
+
+A named entry point for other Workers of the same Cloudflare account. It has no HTTP route, so it is not reachable from the internet: only a Worker with a Service Binding to it can call it.
+
+Caller side (`wrangler.toml` of the calling Worker):
+
+```toml
+[[services]]
+binding = "METEO"
+service = "meteo-star-bot"
+entrypoint = "WeatherNow"
+```
+
+```js
+const r = await env.METEO.now(49.8913, 36.021);
+// { ok: true, source: "smart", t: -6.2, feels: -10.3, code: 3, tMin: -8.3, tMax: -3.1,
+//   hour: "2026-12-01T09:00", utcOffsetSec: 7200, cell: "49.9_36.0", samples: 58,
+//   credit: "Open-Meteo.com, CC BY 4.0", at: 1796111000147 }
+```
+
+- `t` is the Smart temperature of the current hour, the same value the bot's own summary shows as "now" (`fetchWeather` with source `smart`, hour picked by `findNowIdx`). `feels` and `code` are from the same hour, `tMin`/`tMax` are today's local daily values. Numbers are rounded to 0.1.
+- `source` is `smart` when `getSmartConfig` returned a config for the cell and `avg` when it returned null (KV read failed). A cell without accuracy data still reports `smart` with `samples: 0`: its weights are uniform, so the value equals the plain mean.
+- `cell` is the 0.1° accuracy cell, `samples` the number of its records with observations.
+- Never throws. Invalid coordinates give `{ ok: false, error: "invalid_coords" }`; Open-Meteo failures, bad data or a 10 s timeout give `{ ok: false, error: "upstream" }`.
+- Answers are cached in memory per point (lat/lon rounded to 2 decimals): 15 minutes for a good answer, 5 minutes for a failure.
+- Each computation keeps the point's cell in `acc:registry` (through `registerAccuracyLocation`, at most every 12 hours), so the daily accuracy cron keeps the cell's Smart weights fresh even if nobody opens the point on the site.
+- Test: `TZ=UTC node scripts/test-weather-now.mjs [path-to-acc-cell.json]`.
+
 ## Структура подписки в KV
 
 Ключ: `sub:<chat_id>` (например `sub:151252296`)
